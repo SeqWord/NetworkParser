@@ -44,11 +44,14 @@ Optional `split` column must be `train` / `test` respectively.
 | `12_prjca_external_fastq_query.sh` | PRJCA FASTQ query with **`panel_bcftools`** + evaluate |
 | `13_prjca_phenotype_seeded10_vcf_query.sh` | Query **Phenotype_AMR_Profile_seeded_10** on **existing Chinese VCFs** + evaluate (AMR→Profile) |
 | `14_prjca_hierarchy_seeded01_vcf_query.sh` | Query **Hierarchy_*_seeded_01** on **existing Chinese VCFs** + evaluate (Lineage→AMR→Profile) |
+| `15_nonhierarchical_global_baseline.sh` | Independent global models for the three experiment-01 targets on the same AFRO split; automatically compares with 01 when available. |
+| `16_compare_hierarchy_vs_flat.sh` | Rebuild the paired report from existing hierarchy and flat evaluation packs. |
 | `pbs_01_*.pbs` | Main seeded hierarchy job |
 | `pbs_11_leakage_aware_cv.pbs` | CV job (same PBS resources as 01) |
 | `pbs_12_prjca_external_fastq.pbs` | External PRJCA FASTQ job |
 | `pbs_13_prjca_phenotype_seeded10_vcf.pbs` | Phenotype light model × Chinese VCFs |
 | `pbs_14_prjca_hierarchy_seeded01_vcf.pbs` | Full hierarchy seeded_01 × Chinese VCFs |
+| `pbs_15_nonhierarchical_global_baseline.pbs` | Flat-global AFRO held-out baseline and hierarchy comparison |
 | `pbs_run_experiment.sh` | Generic: `qsub -v EXPERIMENT=01\|11\|12 ...` |
 | `afro_vcf_config.json` | AFRO callability without seed |
 | `afro_seed_known_markers_config.json` | Template seed config (01 writes runtime copy with catalogue path) |
@@ -82,7 +85,17 @@ qsub pbs_14_prjca_hierarchy_seeded01_vcf.pbs
 # 5) Light phenotype model (seeded_10) on already-called Chinese VCFs
 qsub pbs_13_prjca_phenotype_seeded10_vcf.pbs
 # control arm: qsub -v ARM=control pbs_13_prjca_phenotype_seeded10_vcf.pbs
+
+# 6) Flat global comparator on the identical AFRO holdout
+qsub pbs_15_nonhierarchical_global_baseline.pbs
+# Output report: Results/All_VCFs/chi2_fdr/Hierarchy_vs_Flat_Global_seeded_16/comparison_report.md
 ```
+
+The flat job keeps the experiment-01 split, VCF policy, filter, seed/control
+arm, model selector, and evaluation criteria. It changes only the architecture:
+each label receives an independent cohort-wide model. The report includes
+per-level metric deltas, paired bootstrap confidence intervals, exact McNemar
+tests, and an all-truth full-path comparison where abstentions count as errors.
 
 ### Local Mac: full hierarchy seeded_01 × Chinese VCFs (no re-calling)
 

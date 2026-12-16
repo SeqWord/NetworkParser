@@ -52,8 +52,10 @@ case "${EXPERIMENT}" in
   11) script="11_leakage_aware_cv.sh" ;;
   12) script="12_prjca_external_fastq_query.sh" ;;
   13) script="13_prjca_phenotype_seeded10_vcf_query.sh" ;;
+  14) script="14_prjca_hierarchy_seeded01_vcf_query.sh" ;;
+  15) script="15_nonhierarchical_global_baseline.sh" ;;
   *)
-    echo "Unknown EXPERIMENT=${EXPERIMENT}. Use 01–08, 11 (CV), 12–13 (PRJCA)." >&2
+    echo "Unknown EXPERIMENT=${EXPERIMENT}. Use 01–08, 11 (CV), 12–14 (PRJCA), or 15 (flat baseline)." >&2
     exit 2
     ;;
 esac

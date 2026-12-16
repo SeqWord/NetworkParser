@@ -199,13 +199,20 @@ if metadata[metadata_sample_column].duplicated().any():
     ].unique()
     fail(f"duplicate sample IDs in authoritative metadata: {duplicates[:10].tolist()}")
 
-# Full enriched metadata for training (includes train + test IDs).
+# Full enriched metadata for audit only; training metadata is restricted.
+metadata_by_sample = metadata.set_index(metadata_sample_column, drop=False)
+missing_train = sorted(set(train_ids) - set(metadata_by_sample.index))
+if missing_train:
+    fail(f"missing training metadata: {missing_train[:10]}")
+training_metadata = metadata_by_sample.loc[train_ids].reset_index(drop=True)
+audit_path = clean_root / "metadata_with_lineage_family.csv"
+metadata.to_csv(audit_path, index=False)
 metadata_path.parent.mkdir(parents=True, exist_ok=True)
 tmp_meta = metadata_path.with_name(f".{metadata_path.name}.tmp")
-metadata.to_csv(tmp_meta, index=False)
+training_metadata.to_csv(tmp_meta, index=False)
 tmp_meta.replace(metadata_path)
 print(
-    f"Prepared training metadata with Lineage_family: samples={len(metadata)} "
+    f"Prepared training metadata with Lineage_family: samples={len(training_metadata)} "
     f"path={metadata_path}"
 )
 

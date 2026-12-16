@@ -11,7 +11,6 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${SCRIPT_DIR}/00_config.sh"
 
 # Ensure META / EVALUATION_META include Lineage_family
-bash "${SCRIPT_DIR}/00_prepare_inputs.sh"
 bash "${SCRIPT_DIR}/00_preflight.sh" \
   Lineage_family Lineage_clean AMR_binary Resistance_Profile_Collapsed
 cd "${PROJECT_ROOT}"
