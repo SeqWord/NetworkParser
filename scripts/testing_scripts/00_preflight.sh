@@ -123,14 +123,12 @@ missing_labels = [label for label in sys.argv[1:] if label not in meta.columns]
 if missing_labels:
     fail(f"metadata is missing requested labels: {missing_labels}")
 
-metadata_ids = set(meta[sample_column].dropna().astype(str).str.strip())
-missing_train_ids = sorted(train_ids - metadata_ids)
-missing_test_ids = sorted(test_ids - metadata_ids)
-if missing_train_ids or missing_test_ids:
-    fail(
-        "VCF sample IDs missing from metadata; "
-        f"train={missing_train_ids[:10]} test={missing_test_ids[:10]}"
-    )
+metadata_series = meta[sample_column].astype(str).str.strip()
+if metadata_series.duplicated().any():
+    fail("duplicate training metadata IDs")
+metadata_ids = set(metadata_series)
+if metadata_ids != train_ids:
+    fail(f"training metadata mismatch: missing={sorted(train_ids-metadata_ids)[:10]} extra={sorted(metadata_ids-train_ids)[:10]}")
 
 evaluation_meta = pd.read_csv(
     evaluation_meta_path,
@@ -230,7 +228,11 @@ if not config.assume_absent_variant_is_reference:
     )
 
 catalogue_rows = 0
-if os.environ.get("RUN_PANEL_ANNOTATION") == "1" and catalogue_path is not None:
+if config.seed_known_markers or os.environ.get("RUN_PANEL_ANNOTATION") == "1":
+    if config.seed_known_markers:
+        catalogue_path = Path(config.known_markers_path) if config.known_markers_path else None
+    if catalogue_path is None or not catalogue_path.is_file():
+        fail("required resistance catalogue missing")
     catalogue = pd.read_csv(catalogue_path, sep="\t", dtype=str, keep_default_na=False)
     required = {"Position", "Ref", "Alt", "Gene", "Drug", "Contig", "Reference_build"}
     missing_columns = sorted(required - set(catalogue.columns))

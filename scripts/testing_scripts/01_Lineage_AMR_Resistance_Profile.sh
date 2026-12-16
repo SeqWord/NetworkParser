@@ -12,10 +12,6 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${SCRIPT_DIR}/00_config.sh"
 
-bash "${SCRIPT_DIR}/00_prepare_inputs.sh"
-bash "${SCRIPT_DIR}/00_preflight.sh" \
-  Lineage_clean AMR_binary Resistance_Profile_Collapsed
-cd "${PROJECT_ROOT}"
 
 if [[ -n "${CATALOGUE}" && "${CATALOGUE}" != /* ]]; then
   CATALOGUE="${SCRIPT_DIR}/${CATALOGUE}"
@@ -29,33 +25,17 @@ SEED_KNOWN_MARKERS="${SEED_KNOWN_MARKERS:-1}"
 # Explicit default: CV is expensive; enable with RUN_LEAKAGE_AWARE_CV=1
 RUN_LEAKAGE_AWARE_CV="${RUN_LEAKAGE_AWARE_CV:-0}"
 
-# Resolve train config: seeded phenotype panels (default) or pure statistical.
 if [[ "${SEED_KNOWN_MARKERS}" == "1" || "${SEED_KNOWN_MARKERS}" == "true" ]]; then
   RUN_NAME="${RUN_NAME_OVERRIDE:-Hierarchy_Lineage_AMR_Resistance_Profile_seeded_01}"
-  # Runtime config so known_markers_path always matches CATALOGUE from 00_config.
-  SEED_CFG_DIR="${BASE_OUT}/.runtime_configs"
-  mkdir -p "${SEED_CFG_DIR}"
-  NETWORKPARSER_CONFIG="${SEED_CFG_DIR}/afro_seed_known_markers.runtime.json"
-  cat > "${NETWORKPARSER_CONFIG}" <<EOF
-{
-  "min_gq_per_sample": 0,
-  "assume_absent_variant_is_reference": true,
-  "seed_known_markers": true,
-  "known_markers_path": "${CATALOGUE}",
-  "seed_known_markers_mode": "force_include",
-  "seed_known_markers_stage_substrings": "amr,resistance,pheno,profile,resistant,susceptible",
-  "seed_known_markers_max": null
-}
-EOF
-  echo "Known-marker seed ENABLED | catalogue=${CATALOGUE}"
-  echo "Runtime config: ${NETWORKPARSER_CONFIG}"
 else
   RUN_NAME="${RUN_NAME_OVERRIDE:-Hierarchy_Lineage_AMR_Resistance_Profile_01}"
-  NETWORKPARSER_CONFIG="${NETWORKPARSER_CONFIG:-${SCRIPT_DIR}/afro_vcf_config.json}"
-  echo "Known-marker seed DISABLED | config=${NETWORKPARSER_CONFIG}"
 fi
-
 RUN_DIR="${BASE_OUT}/${RUN_NAME}"
+if [[ "${GLOBAL_FALLBACK_LABELS}" != none || "${HIERARCHY_RESUME}" != 0 ]]; then
+  echo "Matched hierarchy requires GLOBAL_FALLBACK_LABELS=none and HIERARCHY_RESUME=0" >&2
+  exit 2
+fi
+source "${SCRIPT_DIR}/comparison_arm_setup.sh"
 
 mkdir -p \
   "${RUN_DIR}" \

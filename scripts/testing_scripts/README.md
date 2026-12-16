@@ -1,3 +1,5 @@
+> **Updated comparison workflow:** See [START_HERE.md](START_HERE.md). The original instructions below are retained for context; comparison defaults and output protection have changed.
+
 # NetworkParser validation scripts
 
 Copy-pasteable shell scripts for NetworkParser hierarchy experiments.
@@ -33,6 +35,8 @@ Important: the current NetworkParser `cross-validate` CLI validates **one superv
 | `03`–`08` | Legacy / comparison experiments (includes old supergroup runs) |
 | `09_annotate_existing_run.sh` | Runs WHO catalogue annotation on an already-trained hierarchy run. |
 | **`10_phenotype_AMR_profile_known_marker_seed.sh`** | **Light A/B:** `AMR_binary → Resistance_Profile` only (+ optional known-marker seed). No lineage. CV/annotate off by default. |
+| **`15_nonhierarchical_global_baseline.sh`** | Trains one independent cohort-wide model per experiment-01 target, queries the identical holdout, and uses the same hierarchy evaluation pack. |
+| **`16_compare_hierarchy_vs_flat.sh`** | Produces metric deltas and paired per-sample tests for hierarchy versus flat global models. |
 | `run_all_networkparser_validation.sh` | Runs selected experiments sequentially (default: `01` `02`) |
 
 **Config keys:** `META_SOURCE`, `META`, `EVALUATION_META`, `TRAIN_GENOMIC`, `TEST_GENOMIC`, `REF`, `BASE_OUT`, `N_JOBS`, `FILTER`, `SEED_KNOWN_MARKERS`, `RUN_LEAKAGE_AWARE_CV`, `CV_*`, `RUN_PANEL_ANNOTATION`, `CATALOGUE`, `STABILITY_TSV`, `MIN_STABILITY`, `HIERARCHY_RESUME`, `GLOBAL_FALLBACK_LABELS`.
@@ -120,6 +124,48 @@ HIERARCHY_RESUME=1 bash 01_Lineage_AMR_Resistance_Profile.sh
 bash run_all_networkparser_validation.sh          # default 01 02
 bash run_all_networkparser_validation.sh 01 02 06
 ```
+
+## Compare hierarchy with a non-hierarchical baseline
+
+The flat arm uses the same manifest-backed train/test split, callability config,
+central feature filter, panel selection, model-selection pathway, random seed,
+and held-out evaluation pack. Its only intended architectural difference is
+that each target is learned by an independent global model; predictions are not
+conditioned on an upstream label and there is no hierarchy routing.
+
+If experiment 01 already exists, train the flat arm and compare automatically:
+
+```bash
+bash 15_nonhierarchical_global_baseline.sh
+```
+
+To run both arms from the comparison wrapper:
+
+```bash
+RUN_HIERARCHY=1 RUN_FLAT=1 bash 16_compare_hierarchy_vs_flat.sh
+```
+
+To compare existing arms without retraining:
+
+```bash
+RUN_HIERARCHY=0 RUN_FLAT=0 bash 16_compare_hierarchy_vs_flat.sh
+```
+
+Useful overrides are `FLAT_ALGORITHM` (default `auto`), `EVAL_BOOTSTRAP`
+(default `500`), `COMPARE_BOOTSTRAP` (default `2000`),
+`HIERARCHY_EVALUATION_DIR`, and `FLAT_EVALUATION_DIR`.
+
+The comparison output contains:
+
+- `metric_deltas.tsv` — positive deltas favour the hierarchy;
+- `paired_sample_outcomes.tsv` — held-out correctness for both arms;
+- `comparison_summary.json` — paired bootstrap CIs and exact McNemar tests;
+- `comparison_report.md` — concise per-level and full-path report.
+
+For the practical conclusion, use `full_path_all_truth` in the paired section:
+it counts abstentions/missing predictions as incorrect. The older fully-called
+path accuracy is retained as a secondary diagnostic because its denominator can
+change when the models abstain at different rates.
 
 ## Training artifacts (new)
 

@@ -21,8 +21,10 @@ for experiment in "$@"; do
     07) script="07_Lineage_AMR_Resistance_Profile.sh" ;;
     08) script="08_Supergroup_Lineage_AMR_Resistance.sh" ;;
     09) script="09_annotate_existing_run.sh" ;;
+    15) script="15_nonhierarchical_global_baseline.sh" ;;
+    16) script="16_compare_hierarchy_vs_flat.sh" ;;
     *)
-      echo "Unknown experiment '${experiment}'. Choose from: 01 02 03 04 05 06 07 08 09" >&2
+      echo "Unknown experiment '${experiment}'. Choose from: 01 02 03 04 05 06 07 08 09 15 16" >&2
       exit 2
       ;;
   esac

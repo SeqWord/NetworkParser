@@ -1,0 +1,27 @@
+#!/bin/bash
+#PBS -l select=1:ncpus=24:mem=120GB
+#PBS -P RCHPC
+#PBS -l walltime=96:00:00
+#PBS -m abe
+#PBS -M nmfuphi@csir.co.za
+#PBS -N np_flat15
+#PBS -o /mnt/lustre/users/nmfuphi/phDproject/Results/pbs_logs/np_flat15.out
+#PBS -e /mnt/lustre/users/nmfuphi/phDproject/Results/pbs_logs/np_flat15.err
+set -euo pipefail
+
+if [[ -n "${PBS_O_WORKDIR:-}" ]]; then
+  cd "${PBS_O_WORKDIR}"
+fi
+
+CLUSTER_SCRIPTS="${CLUSTER_SCRIPTS:-/home/nmfuphi/network_parser/scripts/testing_scripts_cluster}"
+source "${CLUSTER_SCRIPTS}/00_env_cluster.sh"
+source "${CLUSTER_SCRIPTS}/00_config.sh"
+
+mkdir -p "${PBS_LOG_DIR}" "${BASE_OUT}"
+export N_JOBS="${N_JOBS:-24}"
+export SEED_KNOWN_MARKERS="${SEED_KNOWN_MARKERS:-1}"
+export FLAT_ALGORITHM="${FLAT_ALGORITHM:-auto}"
+export PROJECT_ROOT PYTHON_BIN
+
+cd "${PROJECT_ROOT}"
+bash "${CLUSTER_SCRIPTS}/15_nonhierarchical_global_baseline.sh"

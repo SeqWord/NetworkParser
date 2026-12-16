@@ -26,7 +26,6 @@ RUN_LEAKAGE_AWARE_CV="${RUN_LEAKAGE_AWARE_CV:-0}"
 RUN_PANEL_ANNOTATION="${RUN_PANEL_ANNOTATION:-0}"
 SEED_KNOWN_MARKERS="${SEED_KNOWN_MARKERS:-1}"
 
-bash "${SCRIPT_DIR}/00_prepare_inputs.sh"
 bash "${SCRIPT_DIR}/00_preflight.sh" \
   AMR_binary Resistance_Profile_Collapsed
 cd "${PROJECT_ROOT}"

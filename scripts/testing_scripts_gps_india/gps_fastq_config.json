@@ -1,0 +1,11 @@
+{
+  "min_gq_per_sample": 0,
+  "assume_absent_variant_is_reference": true,
+  "fastq_call_mode": "full",
+  "fastq_ploidy": 1,
+  "fastq_emit_gvcf": false,
+  "fastq_sample_platform": "ILLUMINA",
+  "fastq_normalize_vcf": true,
+  "fastq_clean_intermediates": true,
+  "seed_known_markers": false
+}
