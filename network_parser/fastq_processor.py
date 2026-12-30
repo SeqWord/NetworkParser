@@ -147,6 +147,7 @@ class FastqProcessor:
         )
         self.sort_memory = self.sort_memory_per_thread  # backward-compatible attr
         # Prefer gVCF / callable reference so absence is not treated as REF later.
+        self.emit_all_sites = bool(getattr(config, "fastq_emit_all_sites", False))
         self.emit_gvcf = bool(getattr(config, "fastq_emit_gvcf", True))
         self.gvcf_min_dp = int(getattr(config, "fastq_gvcf_min_dp", 10) or 10)
         multi_lane = (
@@ -297,6 +298,7 @@ class FastqProcessor:
             "panel_n_sites": (
                 len(self._panel_sites) if self._panel_sites is not None else None
             ),
+            "emit_all_sites": bool(self.emit_all_sites),
             "emit_gvcf": bool(self.emit_gvcf),
             "gvcf_min_dp": int(self.gvcf_min_dp),
             "normalize_vcf": bool(self.normalize_vcf),
@@ -836,7 +838,12 @@ class FastqProcessor:
                 self.intermediate_dir / f"{self._safe_sample_name(sample)}.raw.vcf.gz"
             )
 
-        if self.emit_gvcf:
+        if self.emit_all_sites:
+            call_args = (
+                f"bcftools call -m {ploidy_arg} -a GQ "
+                f"--threads {threads} -Oz -o {shlex.quote(str(raw_vcf))}"
+            )
+        elif self.emit_gvcf:
             # -g DP: emit gVCF blocks with min depth for callable reference.
             call_args = (
                 f"bcftools call -m {ploidy_arg} -g {int(self.gvcf_min_dp)} "
@@ -853,8 +860,11 @@ class FastqProcessor:
         # Without -a FORMAT/DP, bcftools >=1.1x fails with:
         #   "--gvcf output mode requires FORMAT/DP tag, which is not present"
         mpileup_annots = ""
-        if self.emit_gvcf:
+        if self.emit_gvcf or self.emit_all_sites:
             mpileup_annots = "-a FORMAT/DP,FORMAT/AD "
+        base_quality_arg = ""
+        if self.emit_all_sites:
+            base_quality_arg = f"--min-BQ {int(self.panel_min_base_quality)} "
 
         region_arg = ""
         if self.call_mode == "panel_bcftools":
@@ -878,6 +888,7 @@ class FastqProcessor:
             f"bcftools mpileup -f {shlex.quote(str(self.ref_genome))} "
             f"{region_arg}"
             f"{mpileup_annots}"
+            f"{base_quality_arg}"
             f"-Ou --min-MQ {int(self.min_mapping_quality)} {shlex.quote(str(sorted_bam))} "
             f"| {call_args}"
         )
@@ -894,8 +905,7 @@ class FastqProcessor:
                     "norm",
                     "-f",
                     str(self.ref_genome),
-                    "-m",
-                    "-both",
+                    *([] if self.emit_all_sites else ["-m", "-both"]),
                     "-Oz",
                     "-o",
                     str(final_vcf),

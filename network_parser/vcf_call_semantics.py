@@ -33,8 +33,8 @@ from __future__ import annotations
 from bisect import bisect_right
 import gzip
 import logging
-import warnings
-from dataclasses import dataclass, field, asdict
+import math
+from dataclasses import asdict, dataclass, field, replace
 from enum import Enum
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union
@@ -64,6 +64,8 @@ NON_CALLABLE = float("nan")
 class VcfQCConfig:
     """QC and callability policy shared by training and query."""
 
+    coverage_aware_all_sites: bool = False
+    min_called_allele_fraction: float = 0.9
     qual_threshold: float = 30.0
     min_dp: int = 10
     min_gq: int = 20
@@ -128,6 +130,12 @@ class VcfQCConfig:
                 if value.strip()
             ]
         return cls(
+            coverage_aware_all_sites=bool(
+                getattr(config, "fastq_emit_all_sites", False)
+            ),
+            min_called_allele_fraction=float(
+                getattr(config, "min_called_allele_fraction", 0.9)
+            ),
             qual_threshold=float(getattr(config, "qual_threshold", 30.0)),
             min_dp=int(getattr(config, "min_dp_per_sample", 10)),
             min_gq=int(getattr(config, "min_gq_per_sample", 20)),
@@ -333,7 +341,8 @@ def _optional_float(value: Any) -> Optional[float]:
     if value is None or value == "" or value == ".":
         return None
     try:
-        return float(value)
+        result = float(value)
+        return result if math.isfinite(result) else None
     except (TypeError, ValueError):
         return None
 
@@ -356,6 +365,7 @@ def record_fails_site_qc(
     info: Dict[str, str],
     sample_map: Dict[str, str],
     qc: VcfQCConfig,
+    explicit_reference: bool = False,
 ) -> Tuple[bool, List[str]]:
     """
     Return (failed, reasons) for FILTER + QUAL/DP/GQ/MQ/MQ0F.
@@ -365,6 +375,11 @@ def record_fails_site_qc(
     zero (which is a real observation that may pass or fail on its own).
     """
     reasons: List[str] = []
+    if qc.coverage_aware_all_sites and (
+        qc.assume_absent_variant_is_reference
+        or not 0 < qc.min_called_allele_fraction <= 1
+    ):
+        raise ValueError("Invalid coverage-aware QC policy")
 
     if qc.respect_filter:
         filt = (filter_field or ".").strip()
@@ -376,11 +391,12 @@ def record_fails_site_qc(
         if not all(t in allowed for t in tokens):
             reasons.append(f"FILTER={filt}")
 
-    qual = _optional_float(qual_str)
-    if qual is None:
-        reasons.append("QUAL_missing")
-    elif qual < float(qc.qual_threshold):
-        reasons.append(f"QUAL={qual}<{qc.qual_threshold}")
+    if not (qc.coverage_aware_all_sites and explicit_reference):
+        qual = _optional_float(qual_str)
+        if qual is None:
+            reasons.append("QUAL_missing")
+        elif qual < float(qc.qual_threshold):
+            reasons.append(f"QUAL={qual}<{qc.qual_threshold}")
 
     # Prefer sample-level DP; fall back to INFO; distinguish missing from zero.
     dp = _optional_int(sample_map.get("DP"))
@@ -391,8 +407,10 @@ def record_fails_site_qc(
     elif dp < int(qc.min_dp):
         reasons.append(f"DP={dp}<{qc.min_dp}")
 
-    # GQ is required when threshold > 0; missing ≠ measured zero.
-    if int(qc.min_gq) > 0:
+    # Outside coverage-aware all-sites mode, GQ is required whenever the
+    # threshold is active.  All-sites mode handles GQ below because bcftools
+    # commonly omits FORMAT/GQ for explicit reference records.
+    if int(qc.min_gq) > 0 and not qc.coverage_aware_all_sites:
         gq = _optional_int(sample_map.get("GQ"))
         if gq is None:
             gq = _optional_int(info.get("GQ"))
@@ -417,6 +435,44 @@ def record_fails_site_qc(
             reasons.append("MQ0F_missing")
         elif mq0f > float(qc.mq0f_threshold):
             reasons.append(f"MQ0F={mq0f}>{qc.mq0f_threshold}")
+
+    if qc.coverage_aware_all_sites:
+        # Per-sample genotype evidence is mandatory, even for explicit REF.
+        # bcftools all-sites output usually leaves GQ missing for an explicit
+        # reference call.  In that case, DP plus called-allele AD/fraction are
+        # the reference-call evidence.  Alternate calls still require GQ, and
+        # any reported GQ (reference or alternate) must pass the threshold.
+        dp = _optional_int(sample_map.get("DP"))
+        gq = _optional_int(sample_map.get("GQ"))
+        if dp is None or dp < max(1, qc.min_dp):
+            reasons.append("coverage_sample_DP_missing_or_low")
+        if int(qc.min_gq) > 0:
+            if gq is None:
+                if not explicit_reference:
+                    reasons.append("coverage_sample_GQ_missing_or_low")
+            elif gq < int(qc.min_gq):
+                reasons.append("coverage_sample_GQ_missing_or_low")
+        gt = parse_gt(sample_map.get("GT", ""))
+        indices = set(gt.indices)
+        try:
+            ad = [int(x) for x in sample_map.get("AD", "").split(",")]
+            if (
+                gt.any_missing
+                or len(indices) != 1
+                or gt.ploidy not in qc.supported_ploidies
+                or any(x < 0 for x in ad)
+            ):
+                raise ValueError("invalid GT/AD")
+            idx = next(iter(indices))
+            if idx is None or not 0 <= idx < len(ad) or not dp or sum(ad) > dp:
+                raise ValueError("invalid AD/DP")
+            # DP denominator conservatively includes unassigned observations.
+            if ad[idx] < max(1, qc.min_dp):
+                reasons.append("coverage_called_allele_depth_low")
+            if ad[idx] / dp < qc.min_called_allele_fraction:
+                reasons.append("coverage_called_allele_fraction_low")
+        except (ValueError, TypeError, IndexError):
+            reasons.append("coverage_GT_AD_missing_or_invalid")
 
     return (len(reasons) > 0, reasons)
 
@@ -581,7 +637,31 @@ def classify_vcf_record(
     sample_field = parts[9] if len(parts) >= 10 else None
     sample_map = parse_sample_fields(fmt, sample_field)
 
+    if qc.coverage_aware_all_sites and (
+        end_pos > pos
+        or len(ref) != 1
+        or ref not in "ACGT"
+        or any(a not in {"A", "C", "G", "T"} for a in alts)
+    ):
+        return AlleleCall(
+            state=CallState.UNRESOLVED_OR_AMBIGUOUS,
+            chrom=chrom,
+            pos=pos,
+            ref=ref,
+            alts=alts,
+            qc_reasons=["coverage_requires_explicit_snp_site"],
+            sample_name=sample_name,
+            source_vcf=source_vcf,
+        )
+    gt_for_qc = parse_gt(sample_map.get("GT", ""))
+    explicit_reference = (
+        not gt_for_qc.any_missing
+        and bool(gt_for_qc.indices)
+        and all(i == 0 for i in gt_for_qc.indices)
+        and gt_for_qc.ploidy in qc.supported_ploidies
+    )
     failed, reasons = record_fails_site_qc(
+        explicit_reference=explicit_reference,
         qual_str=qual_str,
         filter_field=filter_field,
         info=info,
@@ -636,7 +716,7 @@ def classify_vcf_record(
     is_ref_block = bool(
         qc.expand_gvcf_ref_blocks
         and state == CallState.CALLED_REFERENCE
-        and (is_gvcf_symbolic or end_pos > pos)
+        and (end_pos > pos or (is_gvcf_symbolic and not qc.coverage_aware_all_sites))
     )
 
     return AlleleCall(
@@ -1318,7 +1398,8 @@ def iter_sample_calls(
     Legacy keyword thresholds override qc fields when provided.
     """
     base = qc or VcfQCConfig()
-    cfg = VcfQCConfig(
+    cfg = replace(
+        base,
         qual_threshold=float(
             qual_thresh if qual_thresh is not None else base.qual_threshold
         ),
@@ -1329,16 +1410,5 @@ def iter_sample_calls(
             mq0f_thresh if mq0f_thresh is not None else base.mq0f_threshold
         ),
         biallelic_only=bool(biallelic_only),
-        supported_ploidies=base.supported_ploidies,
-        respect_filter=base.respect_filter,
-        allowed_filters=base.allowed_filters,
-        assume_absent_variant_is_reference=base.assume_absent_variant_is_reference,
-        validate_ref_against_genome=base.validate_ref_against_genome,
-        expand_gvcf_ref_blocks=base.expand_gvcf_ref_blocks,
-        min_feature_recovery_fraction=base.min_feature_recovery_fraction,
-        min_callable_fraction=base.min_callable_fraction,
-        enforce_query_callability_gates=base.enforce_query_callability_gates,
-        contig_alias_map=base.contig_alias_map,
-        allow_position_only_match=base.allow_position_only_match,
     )
     return parse_vcf_calls(vcf_path, qc=cfg)

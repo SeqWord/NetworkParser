@@ -52,7 +52,12 @@ class NetworkParserConfig:
     min_feature_recovery_fraction: float = 0.5
     min_callable_fraction: float = 0.5
     enforce_query_callability_gates: bool = True
+    # Opt in to checking all binary completions of missing terminal-model inputs.
+    # Withhold the terminal call if the missingness exceeds this search budget.
+    query_terminal_stability_max_missing: Optional[int] = None
     # FASTQ calling: emit gVCF-style callable reference where supported.
+    fastq_emit_all_sites: bool = False
+    min_called_allele_fraction: float = 0.9
     fastq_emit_gvcf: bool = True
     fastq_gvcf_min_dp: int = 10
 
@@ -488,7 +493,9 @@ class NetworkParserConfig:
     # -------------------------------------------------
     # Runs after central statistical filtering and before ML / tree fitting.
     # It ranks retained features by corrected/empirical/raw p-value, evaluates
-    # top-N panels, and forwards the smallest panel with acceptable separability.
+    # top-N panels, and forwards the smallest passing panel whose score is close
+    # to the best passing candidate.  This avoids accepting a barely adequate
+    # compact panel when a modestly larger panel is substantially better.
     run_feature_panel_separability_check: bool = True
     feature_panel_sizes: tuple = (100, 200, 500, 1000)
     feature_panel_metric: Literal[
@@ -514,6 +521,10 @@ class NetworkParserConfig:
     feature_panel_selection_rule: Literal[
         "smallest_passing", "best_passing", "best_available"
     ] = "smallest_passing"
+    # For ``smallest_passing``, choose the smallest passing panel no more than
+    # this absolute score below the best passing panel.  With the default 0.01,
+    # a compact panel must be within one percentage point of the best score.
+    feature_panel_best_score_tolerance: float = 0.01
     feature_panel_cv_splits: int = 5
     # Keep the model-ready search restricted to the configured compact panels.
     # The complete centrally filtered matrix is available only as an explicit
@@ -922,6 +933,13 @@ class NetworkParserConfig:
             raise ValueError("min_callable_fraction must be in [0, 1]")
         if not isinstance(self.enforce_query_callability_gates, bool):
             raise ValueError("enforce_query_callability_gates must be boolean")
+        stability_limit = self.query_terminal_stability_max_missing
+        if stability_limit is not None and (
+            type(stability_limit) is not int or not 1 <= stability_limit <= 10
+        ):
+            raise ValueError(
+                "query_terminal_stability_max_missing must be null or an integer from 1 to 10"
+            )
         raw_supported_ploidies = self.vcf_supported_ploidies
         if isinstance(raw_supported_ploidies, str):
             raw_supported_ploidies = [
@@ -938,6 +956,28 @@ class NetworkParserConfig:
         if not supported_ploidies or any(value < 1 for value in supported_ploidies):
             raise ValueError("vcf_supported_ploidies must contain positive integers")
         self.vcf_supported_ploidies = supported_ploidies
+        self.min_called_allele_fraction = float(self.min_called_allele_fraction)
+        if not 0 < self.min_called_allele_fraction <= 1:
+            raise ValueError("min_called_allele_fraction must be in (0, 1]")
+        if not isinstance(self.fastq_emit_all_sites, bool):
+            raise ValueError("fastq_emit_all_sites must be boolean")
+        if self.fastq_emit_all_sites and (
+            self.min_dp_per_sample < 1
+            or self.min_gq_per_sample < 1
+            or self.fastq_panel_min_base_quality < 1
+            or self.fastq_min_mapping_quality < self.mq_threshold
+        ):
+            raise ValueError(
+                "all-sites mode requires positive DP/GQ/base-Q and read MQ >= site MQ threshold"
+            )
+        if self.fastq_emit_all_sites and (
+            self.fastq_emit_gvcf
+            or self.fastq_call_mode != "panel_bcftools"
+            or self.assume_absent_variant_is_reference
+        ):
+            raise ValueError(
+                "all-sites mode requires panel_bcftools, gVCF disabled and strict absence handling"
+            )
         if not isinstance(self.fastq_emit_gvcf, bool):
             raise ValueError("fastq_emit_gvcf must be boolean")
         if int(self.fastq_gvcf_min_dp) < 0:
@@ -1263,6 +1303,13 @@ class NetworkParserConfig:
         }:
             raise ValueError(
                 "feature_panel_selection_rule must be one of: smallest_passing, best_passing, best_available"
+            )
+        self.feature_panel_best_score_tolerance = float(
+            self.feature_panel_best_score_tolerance
+        )
+        if not 0 <= self.feature_panel_best_score_tolerance <= 1:
+            raise ValueError(
+                "feature_panel_best_score_tolerance must be in [0, 1]"
             )
         if self.feature_panel_cv_splits < 2:
             raise ValueError("feature_panel_cv_splits must be >= 2")

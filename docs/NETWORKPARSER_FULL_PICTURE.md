@@ -354,6 +354,8 @@ Query engine injects **Feature_IDs from the trained selected-feature manifest** 
 | `fastq_panel_emit_reference_sites` | `false` | Emit REF calls in VCF |
 | `fastq_panel_sites_bed` | `null` | Optional BED override |
 | `fastq_panel_manifest` | `null` | Optional Feature_ID TSV override |
+| `fastq_emit_all_sites` | `false` | Emit explicit REF/ALT calls at trained panel sites for coverage-aware query; requires `panel_bcftools`, `fastq_emit_gvcf=false`, and strict absence handling |
+| `min_called_allele_fraction` | `0.9` | Minimum AD/DP fraction supporting a callable allele in all-sites mode |
 | `fastq_emit_gvcf` | `true` | gVCF emission (mainly `full` path) |
 | `fastq_gvcf_min_dp` | `10` | Min DP for gVCF REF blocks |
 | `fastq_min_mapping_quality` | `20` | Mapping quality into mpileup |

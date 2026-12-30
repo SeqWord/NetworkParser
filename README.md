@@ -20,8 +20,8 @@ Training does the filtering, feature-panel selection, and model fitting. Query r
 ## 1. Install
 
 ```bash
-git clone https://github.com/Nomlie/network_parser.git
-cd network_parser
+git clone https://github.com/SeqWord/NetworkParser.git
+cd NetworkParser
 conda env create -f environment.yml
 conda activate networkparser
 ```
@@ -168,10 +168,18 @@ Variant-only VCFs often have no GQ and no reference sites. By default a site mis
 | `qual_threshold`, `min_dp_per_sample`, `min_gq_per_sample` | Per-call QC |
 | `assume_absent_variant_is_reference` | Opt-in: missing site → REF (legacy variant-only cohorts) |
 | `expand_gvcf_ref_blocks` | Treat gVCF REF blocks as callable reference |
+| `fastq_emit_all_sites` | Coverage-aware FASTQ query mode: emit explicit calls at trained panel sites; requires `panel_bcftools`, gVCF disabled, and strict absence handling |
+| `min_called_allele_fraction` | Minimum AD/DP fraction supporting the called allele in all-sites mode |
 | `min_feature_recovery_fraction` | Query gate: fraction of the trained panel recovered |
 | `min_callable_fraction` | Query gate: fraction of recovered sites that are callable |
 
 If a query sample falls below those gates, the result is review/abstention instead of a class call.
+In all-sites mode, explicit reference calls are supported by DP and reference
+allele depth/fraction because bcftools may omit GQ for explicit reference
+records. Alternate calls still require GQ, DP, allele depth/fraction, and the
+configured mapping- and base-quality filters.
+See `scripts/testing_scripts_cluster/prjca_coverage_aware_panel_config.json`
+for a complete coverage-aware panel-query configuration.
 
 ## 4. Run the pipeline
 
@@ -343,6 +351,8 @@ Each trained node folder also has the selected-feature list, ranked marker table
 **A hierarchy branch was skipped.** That node had too few samples or classes after the low-support filter. See the registry and `query_route_audit.json`. Rare classes can be reported as `low_support_review_required`.
 
 **Weak-evidence susceptible AMR calls.** A branch AMR model can call susceptible when too few resistance markers resolve. By default the class label is kept and a warning is attached. `--amr_weak_evidence_mode block` replaces the call with a review label.
+
+**Profile predictions that depend on missing markers.** Set `"query_terminal_stability_max_missing": 8` in the query JSON configuration to check fitted terminal calls, including saved terminal fallbacks in a recursive hierarchy. After the callability gates pass, the same fitted model scores every combination of binary values for the missing features. The search covers combinations conservatively, including combinations that may be biologically incompatible. If the predicted class varies or the missing-feature count exceeds the configured limit, the terminal call is withheld for review and the upstream calls are retained. The route audit records the candidate class, classes found during the check, and the number of combinations scored. Use an integer from 1 to 10 for the search limit. The check is opt-in.
 
 **Too few VCF files.** Training needs at least `min_sample_presence` VCFs (default 10) directly in `--genomic`. Nested folders are ignored.
 

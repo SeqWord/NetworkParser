@@ -28,9 +28,11 @@ usage: python run_network_parser.py [-h] [--more] <command> ...
 
 NetworkParser trains hierarchical genomic models and applies them to new samples.
 
-Commands:
+Main commands:
   train-hierarchy   Train models from labelled genomic data
   query             Predict labels for new samples using a trained model
+
+Other commands:
   evaluate          Score saved predictions against metadata
 
 Required inputs / config:
@@ -46,6 +48,8 @@ Show help:
   python run_network_parser.py --more
   python run_network_parser.py train-hierarchy --help
   python run_network_parser.py train-hierarchy --more
+  python run_network_parser.py query --help
+  python run_network_parser.py evaluate --help
 """
 
 GENERAL_HELP_MORE = """\

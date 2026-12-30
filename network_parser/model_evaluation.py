@@ -237,11 +237,13 @@ def end_to_end_prediction_counts(
     called_only_acc = float(correct_called / n_called) if n_called else 0.0
     e2e_acc = float(e2e_correct / n_truth) if n_truth else 0.0
 
-    ci_called = (
-        wilson_interval(correct_called, n_called) if n_called >= 5 else (None, None)
-    )
-    ci_e2e = wilson_interval(e2e_correct, n_truth) if n_truth >= 5 else (None, None)
-    ci_cov = wilson_interval(n_called, n_truth) if n_truth >= 5 else (None, None)
+    # Wilson intervals remain informative at the boundaries (for example, a
+    # perfect external-validation result does not collapse to 100%--100%).
+    # The helper already returns (None, None) for an empty denominator, so do
+    # not suppress intervals for small but non-empty external cohorts.
+    ci_called = wilson_interval(correct_called, n_called)
+    ci_e2e = wilson_interval(e2e_correct, n_truth)
+    ci_cov = wilson_interval(n_called, n_truth)
 
     return {
         "n_truth_samples": n_truth,
@@ -259,6 +261,7 @@ def end_to_end_prediction_counts(
         "accuracy_called_only_ci95": {"low": ci_called[0], "high": ci_called[1]},
         "accuracy_end_to_end_ci95": {"low": ci_e2e[0], "high": ci_e2e[1]},
         "coverage_call_rate_ci95": {"low": ci_cov[0], "high": ci_cov[1]},
+        "confidence_interval_method": "Wilson score interval (95%)",
     }
 
 
@@ -1435,13 +1438,21 @@ def evaluate_hierarchy_prediction_table(
             if col in full_path_df.columns
             else pd.Series(dtype=bool)
         )
+        n_level = int(values.shape[0])
+        n_level_correct = int(values.sum()) if n_level else 0
+        level_ci = wilson_interval(n_level_correct, n_level)
         level_summaries.append(
             {
                 "level_number": int(i),
                 "label_column": label,
                 "prediction_column": pred_level_cols[i - 1],
-                "n_evaluated_samples": int(values.shape[0]),
+                "n_evaluated_samples": n_level,
+                "n_correct": n_level_correct,
                 "level_accuracy": float(values.mean()) if not values.empty else None,
+                "level_accuracy_ci95": {
+                    "low": level_ci[0],
+                    "high": level_ci[1],
+                },
             }
         )
 
@@ -1455,16 +1466,39 @@ def evaluate_hierarchy_prediction_table(
     prefix_path = out / "hierarchy_prefix_depth_counts.tsv"
     prefix_counts.to_csv(prefix_path, sep="\t", index=False)
 
+    n_evaluated = int(full_path_df.shape[0])
+    n_full_path_correct = (
+        int(full_path_df["full_path_correct"].astype(bool).sum()) if n_evaluated else 0
+    )
+    n_terminal_correct = (
+        int(full_path_df["terminal_level_correct"].astype(bool).sum())
+        if n_evaluated
+        else 0
+    )
+    full_path_ci = wilson_interval(n_full_path_correct, n_evaluated)
+    terminal_ci = wilson_interval(n_terminal_correct, n_evaluated)
+
     summary = {
         "status": "success",
         "hierarchy_labels": labels,
-        "n_evaluated_samples": int(full_path_df.shape[0]),
+        "n_evaluated_samples": n_evaluated,
+        "n_full_path_correct": n_full_path_correct,
         "full_path_accuracy": float(full_path_df["full_path_correct"].mean())
         if not full_path_df.empty
         else None,
+        "full_path_accuracy_ci95": {
+            "low": full_path_ci[0],
+            "high": full_path_ci[1],
+        },
+        "n_terminal_level_correct": n_terminal_correct,
         "terminal_level_accuracy": float(full_path_df["terminal_level_correct"].mean())
         if not full_path_df.empty
         else None,
+        "terminal_level_accuracy_ci95": {
+            "low": terminal_ci[0],
+            "high": terminal_ci[1],
+        },
+        "accuracy_ci_method": "Wilson score interval (95%)",
         "mean_deepest_correct_prefix_level": float(
             full_path_df["deepest_correct_prefix_level"].mean()
         )
@@ -1484,6 +1518,7 @@ def evaluate_hierarchy_prediction_table(
         },
         "method_note": (
             "Full-path correctness requires every ordered hierarchy level to match for a sample. "
+            "Accuracy confidence intervals use the 95% Wilson score method. "
             "This is evaluation-only and does not rerun feature filtering, tree construction, bootstrapping, or model training."
         ),
     }
@@ -1976,13 +2011,18 @@ def evaluate_predictions(
             "n_evaluated_samples": 0,
             "n_called_samples": 0,
             "accuracy": 0.0,
+            "accuracy_ci95": {"low": None, "high": None},
             "balanced_accuracy": 0.0,
             "accuracy_called_only": 0.0,
+            "accuracy_called_only_ci95": {"low": None, "high": None},
+            "accuracy_ci_method": "Wilson score interval (95%)",
             "end_to_end": e2e,
             "coverage_call_rate": e2e.get("coverage_call_rate", 0.0),
+            "coverage_call_rate_ci95": e2e.get("coverage_call_rate_ci95"),
             "accuracy_end_to_end_all_truth": e2e.get(
                 "accuracy_end_to_end_all_truth", 0.0
             ),
+            "accuracy_end_to_end_ci95": e2e.get("accuracy_end_to_end_ci95"),
             "method_note": (
                 "All matched predictions abstained or were missing; called-only metrics are empty. "
                 "End-to-end metrics use the full truth denominator. "
@@ -2043,9 +2083,7 @@ def evaluate_predictions(
     n_called = int(len(eval_df))
     n_correct = int((y_true_arr == y_pred_arr).sum())
     called_acc = float(accuracy_score(y_true_arr, y_pred_arr))
-    called_acc_ci = (
-        wilson_interval(n_correct, n_called) if n_called >= 5 else (None, None)
-    )
+    called_acc_ci = wilson_interval(n_correct, n_called)
 
     auc_df, roc_points, pr_points, auc_summary = _roc_pr_outputs(
         eval_df,
@@ -2097,11 +2135,18 @@ def evaluate_predictions(
         "n_classes_observed": int(len(set(y_true_arr))),
         "n_prediction_classes": int(len(set(y_pred_arr))),
         "accuracy": called_acc,
+        # ``accuracy`` is the called-only estimate; retain the explicit field
+        # below while providing a matching generic CI for report consumers.
+        "accuracy_ci95": {
+            "low": called_acc_ci[0],
+            "high": called_acc_ci[1],
+        },
         "accuracy_called_only": called_acc,
         "accuracy_called_only_ci95": {
             "low": called_acc_ci[0],
             "high": called_acc_ci[1],
         },
+        "accuracy_ci_method": "Wilson score interval (95%)",
         "balanced_accuracy": float(
             _balanced_accuracy_no_warning(y_true_arr, y_pred_arr)
         ),
@@ -2124,6 +2169,8 @@ def evaluate_predictions(
         "n_abstained_or_missing_samples": e2e.get("n_abstained_or_missing_samples"),
         "coverage_call_rate": e2e.get("coverage_call_rate"),
         "accuracy_end_to_end_all_truth": e2e.get("accuracy_end_to_end_all_truth"),
+        "accuracy_end_to_end_ci95": e2e.get("accuracy_end_to_end_ci95"),
+        "coverage_call_rate_ci95": e2e.get("coverage_call_rate_ci95"),
         "roc_pr": auc_summary,
         "bootstrap_metric_cis": boot_ci,
         "artifacts": artifacts,
@@ -2134,7 +2181,9 @@ def evaluate_predictions(
             "Per-sample audit includes truth samples without predictions. "
             "Class-support scores are not treated as probabilities unless "
             "scores_are_calibrated_probabilities=True. "
-            "Absent class-score entries are not filled with zero."
+            "Absent class-score entries are not filled with zero. "
+            "Accuracy and coverage confidence intervals use the 95% Wilson score method; "
+            "bootstrap metric intervals remain available separately."
             + (
                 " Role=training_fit_diagnostics: same-data scores are not generalisation performance."
                 if role == "training_fit_diagnostics"
