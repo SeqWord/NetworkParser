@@ -49,6 +49,7 @@ import sys
 import threading
 from collections import defaultdict
 from dataclasses import asdict, is_dataclass
+from itertools import product
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
@@ -566,6 +567,38 @@ def _missingness_state_from_payload(payload: Any) -> Optional[FittedMissingnessS
     return None
 
 
+def _explicit_callable_state(meta: Dict[str, Any], value: Any) -> bool:
+    """Require explicit call metadata and a compatible binary matrix value."""
+    assumed = str(meta.get("assumed_reference", "")).strip().lower()
+    if assumed not in {"", "false", "0", "0.0"}:
+        return False
+    if str(meta.get("allele_call", "")).startswith("assumed_reference"):
+        return False
+    try:
+        state = CallState(str(meta.get("call_state", "")))
+        return state in {
+            CallState.CALLED_REFERENCE,
+            CallState.CALLED_ALTERNATE,
+        } and float(value) in {0.0, 1.0}
+    except (ValueError, TypeError):
+        return False
+
+
+def mask_unverified_query_values(
+    X: pd.DataFrame, metadata: Dict[str, Any]
+) -> pd.DataFrame:
+    """Fail closed in coverage-aware mode; keep evidence separate from imputation."""
+    out = X.apply(pd.to_numeric, errors="coerce").copy()
+    for sample_id, row in out.iterrows():
+        sample_meta = metadata.get(normalize_sample_id(str(sample_id)), {})
+        keep = [
+            _explicit_callable_state(sample_meta.get(str(feature), {}), value)
+            for feature, value in row.items()
+        ]
+        out.loc[sample_id] = row.where(keep)
+    return out
+
+
 def build_query_callability_gates(
     X_raw: pd.DataFrame,
     features: Sequence[str],
@@ -615,6 +648,14 @@ def build_query_callability_gates(
                     )
             if bool(meta.get("assumed_reference", False)):
                 n_assumed_reference += 1
+            if qc.coverage_aware_all_sites and not _explicit_callable_state(
+                meta, row.get(feature, float("nan"))
+            ):
+                if state in {
+                    CallState.CALLED_REFERENCE,
+                    CallState.CALLED_ALTERNATE,
+                }:
+                    state = CallState.UNRESOLVED_OR_AMBIGUOUS
             states.append(state)
 
         gate = callability_gate_result(
@@ -643,6 +684,9 @@ def build_query_callability_gates(
                 "sample_id": sample_id,
                 "n_required_features": int(len(requested)),
                 "call_state_counts": state_counts,
+                "coverage_aware_all_sites": qc.coverage_aware_all_sites,
+                "n_unresolved_model_inputs": len(requested)
+                - int(gate.get("n_callable", 0)),
                 "abstention_reason_codes": reasons,
             }
         )
@@ -662,7 +706,9 @@ def build_query_callability_gates(
     return gates
 
 
-def _prepare_query_matrix_for_payload(payload: Any, X: pd.DataFrame) -> pd.DataFrame:
+def _prepare_query_matrix_for_payload(
+    payload: Any, X: pd.DataFrame, *, strict: bool = False
+) -> pd.DataFrame:
     """Apply only the preprocessor fitted with the deployment model."""
     state = _missingness_state_from_payload(payload)
     if state is None:
@@ -672,12 +718,22 @@ def _prepare_query_matrix_for_payload(payload: Any, X: pd.DataFrame) -> pd.DataF
                 "train-fitted missingness/preprocessing state."
             )
         return X.apply(pd.to_numeric, errors="coerce")
+    if strict:
+        if state.retained_features and list(state.retained_features) != list(X.columns):
+            raise ValueError(
+                "Frozen preprocessing feature order differs from query panel."
+            )
+        missing = [str(column) for column in X.columns if X[column].isna().any()]
+        if any(column not in state.feature_fill_values for column in missing):
+            raise ValueError("Missing required train-fitted imputation value.")
     transformed, _ = transform_with_missingness_state(
         X,
         state,
         apply_imputation=True,
         drop_high_missing_samples=False,
     )
+    if strict and not np.isfinite(transformed.to_numpy(dtype=float)).all():
+        raise ValueError("Non-finite model input remains after frozen preprocessing.")
     return transformed
 
 
@@ -744,7 +800,29 @@ def predict_labels_and_support(
 
     X_predict = X.iloc[predict_positions].copy()
     try:
-        X_model = _prepare_query_matrix_for_payload(payload, X_predict)
+        strict = any(
+            (gate_results or {})
+            .get(sample_ids[position], {})
+            .get("coverage_aware_all_sites", False)
+            for position in predict_positions
+        )
+        X_model = _prepare_query_matrix_for_payload(
+            payload, X_predict, strict=strict
+        )
+        if gate_results is not None:
+            for local, position in enumerate(predict_positions):
+                gate = gate_results.get(sample_ids[position])
+                if gate is not None:
+                    missing = X_predict.iloc[local].isna()
+                    filled = {
+                        str(column): float(X_model.iloc[local][column])
+                        for column in X_model.columns
+                        if column in missing.index
+                        and missing[column]
+                        and pd.notna(X_model.iloc[local][column])
+                    }
+                    gate["n_imputed_model_inputs"] = len(filled)
+                    gate["imputed_model_inputs"] = filled
     except Exception as exc:
         for position in predict_positions:
             sample_id = sample_ids[position]
@@ -864,6 +942,54 @@ def predict_labels_and_support(
     )
 
 
+def assess_missing_input_stability(
+    payload: Any, X: pd.DataFrame, candidate: str, max_missing: int
+) -> Dict[str, Any]:
+    """Audit whether a fitted terminal call survives every binary completion."""
+    row = X.iloc[0]
+    missing_columns = row.index[row.isna()]
+    n_missing = len(missing_columns)
+    audit = {
+        "status": "stable",
+        "n_missing_features": n_missing,
+        "max_missing_features": max_missing,
+        "n_completions_scored": 0,
+        "candidate_prediction": candidate,
+        "possible_predictions": [],
+    }
+    if n_missing == 0:
+        audit["possible_predictions"] = [candidate]
+        return audit
+    if n_missing > max_missing:
+        audit["status"] = "too_many_missing_features"
+        return audit
+
+    numeric = pd.to_numeric(row, errors="coerce")
+    if not numeric[row.notna()].isin([0.0, 1.0]).all():
+        audit["status"] = "unsupported_nonbinary_input"
+        return audit
+
+    # Check the binary feature space conservatively, including combinations
+    # that need not correspond to a biological genotype at multiallelic loci.
+    completed = pd.DataFrame(
+        np.tile(numeric.to_numpy(), (2**n_missing, 1)), columns=X.columns
+    )
+    completed.loc[:, missing_columns] = list(product((0.0, 1.0), repeat=n_missing))
+    try:
+        labels, _, _ = predict_labels_and_support(payload, completed)
+    except Exception:
+        logger.exception("Unable to score missing-marker alternatives")
+        audit["status"] = "completion_scoring_failed"
+        return audit
+    audit["n_completions_scored"] = len(labels)
+    audit["possible_predictions"] = sorted(set(labels))
+    if any(label in {"", "unavailable", "None", "nan"} for label in labels):
+        audit["status"] = "completion_scoring_failed"
+    elif set(labels) != {candidate}:
+        audit["status"] = "unstable"
+    return audit
+
+
 def read_ranked_feature_table(
     filter_summary: Dict[str, Any], registry_base: Path
 ) -> Optional[pd.DataFrame]:
@@ -941,7 +1067,9 @@ def _feature_evidence_role(
     allele_call = _normalised_text(meta.get("allele_call"))
     mapping_status = _normalised_text(meta.get("mapping_status"))
     numeric_value = _safe_float(value)
-    numeric_value = 0.0 if numeric_value is None else float(numeric_value)
+    if numeric_value is None or not np.isfinite(numeric_value):
+        return "unresolved_zero_fill"
+    numeric_value = float(numeric_value)
 
     if allele_call in NONBASELINE_ALLELE_CALLS:
         return "resolved_nonbaseline_state"
@@ -1232,8 +1360,9 @@ def supporting_markers_for_sample(
         if feature_id not in sample_values.index:
             return None
         value = _safe_float(sample_values.get(feature_id))
-        value = 0.0 if value is None else float(value)
-        record: Dict[str, Any] = {"feature": feature_id, "value": value}
+        if value is None or not np.isfinite(value):
+            return None
+        record: Dict[str, Any] = {"feature": feature_id, "value": float(value)}
         if extra:
             record.update(extra)
         record = _attach_metadata(record)
@@ -1461,7 +1590,7 @@ def summarize_feature_evidence_for_model(
         meta = feature_metadata.get(feature, {})
         role = _feature_evidence_role(
             feature_id=feature,
-            value=values.get(feature, 0),
+            value=values.get(feature, float("nan")),
             metadata=meta,
             available_features=available_features,
         )
@@ -1976,8 +2105,17 @@ def decision_tree_path_explanation(
     if not hasattr(model, "tree_"):
         return paths
 
+    raw_missing = X.loc[eligible_ids].isna()
     try:
-        X = _prepare_query_matrix_for_payload(payload, X.loc[eligible_ids])
+        strict = any(
+            (gate_results or {})
+            .get(sample_id, {})
+            .get("coverage_aware_all_sites", False)
+            for sample_id in eligible_ids
+        )
+        X = _prepare_query_matrix_for_payload(
+            payload, X.loc[eligible_ids], strict=strict
+        )
     except ValueError:
         # A failed callability/preprocessing gate has no valid model path.
         return paths
@@ -1999,11 +2137,17 @@ def decision_tree_path_explanation(
                 else f"feature_{feature_idx}"
             )
             value = float(values[feature_idx])
+            suffix = (
+                " [imputed input]"
+                if feature_name in raw_missing.columns
+                and bool(raw_missing.loc[sample_id, feature_name])
+                else ""
+            )
             if value <= threshold:
-                rules.append(f"{feature_name} <= {threshold:.6g}")
+                rules.append(f"{feature_name} <= {threshold:.6g}{suffix}")
                 node_id = int(tree.children_left[node_id])
             else:
-                rules.append(f"{feature_name} > {threshold:.6g}")
+                rules.append(f"{feature_name} > {threshold:.6g}{suffix}")
                 node_id = int(tree.children_right[node_id])
         paths[str(sample_id)] = rules
     return paths
@@ -2157,6 +2301,62 @@ class NetworkParserQueryEngine:
         if f"{prefix}_confidence_note" in review_fields:
             step_fields["confidence_note"] = review_fields[f"{prefix}_confidence_note"]
         return final_pred, candidate, review_fields, step_fields
+
+    def _assess_terminal_stability(
+        self,
+        payload: Any,
+        X_node: pd.DataFrame,
+        prediction: str,
+        level: int,
+        label_columns: Sequence[str],
+    ) -> Optional[Dict[str, Any]]:
+        limit = getattr(self.config, "query_terminal_stability_max_missing", None)
+        if limit is None or level != len(label_columns) or prediction == "unavailable":
+            return None
+        return assess_missing_input_stability(payload, X_node, prediction, limit)
+
+    @staticmethod
+    def _withhold_unverified_terminal_call(
+        *,
+        level: int,
+        label_column: str,
+        node_key: str,
+        stability: Dict[str, Any],
+        callability_gate: Dict[str, Any],
+        row: Dict[str, Any],
+        hierarchy_steps: List[Dict[str, Any]],
+    ) -> Tuple[bool, str, int, str, str]:
+        note = (
+            "The terminal class changed when missing marker inputs were varied."
+            if stability["status"] == "unstable"
+            else "The terminal class could not be checked across missing marker inputs."
+        )
+        prefix = f"level{level}"
+        hierarchy_steps.append(
+            {
+                "level_number": level,
+                "label_column": label_column,
+                "node_key": node_key,
+                "node_status": "abstained",
+                "prediction": "unavailable",
+                "support": None,
+                "interpretation_confidence": "unavailable",
+                "confidence_note": note,
+                "callability_gate": callability_gate,
+                "missing_input_stability": stability,
+            }
+        )
+        row.update(
+            {
+                f"{prefix}_label_column": label_column,
+                f"predicted_{prefix}": "unavailable",
+                f"{prefix}_node_status": "abstained",
+                f"{prefix}_support": None,
+                f"{prefix}_interpretation_confidence": "unavailable",
+                f"{prefix}_confidence_note": note,
+            }
+        )
+        return True, "unavailable", level, "abstained", "terminal_missing_input_review"
 
     def _predict_saved_terminal_fallback(
         self,
@@ -2779,6 +2979,21 @@ class NetworkParserQueryEngine:
             gate_results=node_gates,
         )
         prediction = str(pred[0]) if pred else "unavailable"
+        stability = self._assess_terminal_stability(
+            payload, X_node, prediction, target_level, label_columns
+        )
+        if stability is not None:
+            row[f"{prefix}_missing_input_stability_status"] = stability["status"]
+            if stability["status"] != "stable":
+                return self._withhold_unverified_terminal_call(
+                    level=target_level,
+                    label_column=target_label,
+                    node_key=node_key,
+                    stability=stability,
+                    callability_gate=node_gates[sample_id],
+                    row=row,
+                    hierarchy_steps=hierarchy_steps,
+                )
         support_value = support[0] if support else None
         class_support_value = class_support[0] if class_support else {}
         tree_paths = decision_tree_path_explanation(payload, X_node, node_gates)
@@ -2836,6 +3051,8 @@ class NetworkParserQueryEngine:
             "supporting_markers": markers,
             "decision_path": decision_path,
         }
+        if stability is not None:
+            step["missing_input_stability"] = stability
         step.update(review_step)
         hierarchy_steps.append(step)
 
@@ -3209,6 +3426,24 @@ class NetworkParserQueryEngine:
                 )
                 break
             prediction = str(pred[0]) if pred else "unavailable"
+            stability = self._assess_terminal_stability(
+                payload, X_node, prediction, level_number, label_columns
+            )
+            if stability is not None:
+                row[f"{prefix}_missing_input_stability_status"] = stability["status"]
+                if stability["status"] != "stable":
+                    _, terminal_label, terminal_level, terminal_status, terminal_reason = (
+                        self._withhold_unverified_terminal_call(
+                            level=level_number,
+                            label_column=label_column,
+                            node_key=node_key,
+                            stability=stability,
+                            callability_gate=node_gate,
+                            row=row,
+                            hierarchy_steps=hierarchy_steps,
+                        )
+                    )
+                    break
             support_value = support[0] if support else None
             class_support_value = class_support[0] if class_support else {}
             tree_paths = decision_tree_path_explanation(payload, X_node, node_gates)
@@ -3296,6 +3531,8 @@ class NetworkParserQueryEngine:
                 "supporting_markers": markers,
                 "decision_path": decision_path,
             }
+            if stability is not None:
+                step["missing_input_stability"] = stability
             if fallback_trigger_reason:
                 step["fallback_trigger_reason"] = fallback_trigger_reason
 
@@ -3971,6 +4208,13 @@ class NetworkParserQueryEngine:
                 for sample_id, feature_map in raw_feature_metadata.items()
             }
 
+        if getattr(self.config, "fastq_emit_all_sites", False):
+            if query_input_type not in {"vcf", "fastq"}:
+                raise ValueError(
+                    "Coverage-aware all-sites mode requires VCF or FASTQ input."
+                )
+            X_raw = mask_unverified_query_values(X_raw, raw_feature_metadata)
+
         # Authoritative execution gate for every input mode. Encoder-provided
         # VCF/gVCF summaries remain audit evidence, while both bundled and
         # unbundled inference enforce this model-feature calculation.
@@ -4625,6 +4869,11 @@ def build_hierarchical_query_route_audit(
                         "nonbaseline_evidence_status": (
                             step.get("feature_evidence") or {}
                         ).get("nonbaseline_evidence_status"),
+                        **(
+                            {"missing_input_stability": step["missing_input_stability"]}
+                            if "missing_input_stability" in step
+                            else {}
+                        ),
                     }
                     for step in sample.get("hierarchy_steps", []) or []
                 ],

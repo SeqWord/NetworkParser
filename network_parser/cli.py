@@ -81,6 +81,7 @@ CORE_HELP_DESTS = {
     "registry",
     "predictions",
     "query_input_type",
+    "prediction_mode",
 }
 
 
@@ -337,6 +338,11 @@ def apply_common_overrides(
         config,
         "feature_panel_selection_rule",
         getattr(args, "feature_panel_selection_rule", None),
+    )
+    set_if_provided(
+        config,
+        "feature_panel_best_score_tolerance",
+        getattr(args, "feature_panel_best_score_tolerance", None),
     )
     set_if_provided(
         config,
@@ -848,6 +854,15 @@ def add_rf_fdr_args(parser: argparse.ArgumentParser) -> None:
         help="Rule for choosing among scored feature panels.",
     )
     group.add_argument(
+        "--feature_panel_best_score_tolerance",
+        type=float,
+        default=None,
+        help=(
+            "For smallest_passing, require the selected panel score to be within "
+            "this absolute tolerance of the best passing panel."
+        ),
+    )
+    group.add_argument(
         "--feature_panel_cv_splits",
         type=int,
         default=None,
@@ -1261,9 +1276,23 @@ def build_query_parser(
     )
     parser.add_argument(
         "--query_input_type",
-        choices=["auto", "matrix", "vcf", "fasta", "raw_sequence", "fastq"],
+        choices=["auto", "matrix", "vcf", "fasta", "raw_sequence", "fastq", "encoded_vcf"],
         default="auto",
-        help="How to interpret --genomic. Use fasta for FASTA DNA queries or fastq for paired-end FASTQ directories. raw_sequence is kept as a deprecated alias for fasta.",
+        help="How to interpret --genomic. Use encoded_vcf in flat mode to reuse a hierarchy's vcf_query_encoding directory.",
+    )
+    parser.add_argument(
+        "--prediction-mode",
+        choices=["hierarchical", "flat"],
+        default="hierarchical",
+        help="Use hierarchy routing or query frozen cohort-wide downstream models with shared lineage calls.",
+    )
+    parser.add_argument(
+        "--flat-baseline-dir",
+        help="Trusted output directory from the cohort-wide baseline run, required in flat mode.",
+    )
+    parser.add_argument(
+        "--lineage-predictions",
+        help="Saved hierarchical query prediction CSV or TSV for the same VCFs, required in flat mode.",
     )
     parser.add_argument(
         "--fasta_mapping_mode",
@@ -2033,6 +2062,35 @@ def run_query(args: argparse.Namespace) -> Any:
 
     registry_path = getattr(args, "registry", None)
     bundle_path = getattr(args, "bundle", None)
+    flat_dir = getattr(args, "flat_baseline_dir", None)
+    lineage_predictions = getattr(args, "lineage_predictions", None)
+    if getattr(args, "prediction_mode", "hierarchical") == "flat":
+        if registry_path or bundle_path or not flat_dir or not lineage_predictions:
+            raise ValueError(
+                "Flat mode requires --flat-baseline-dir and --lineage-predictions "
+                "in place of --registry or --bundle."
+            )
+        if args.query_input_type not in {"auto", "vcf", "encoded_vcf"}:
+            raise ValueError("Flat prediction mode requires VCF input or saved VCF encoding.")
+        try:
+            from network_parser.flat_query import query_flat_vcfs
+        except ImportError:  # pragma: no cover - direct source-tree execution
+            from flat_query import query_flat_vcfs  # type: ignore
+
+        return query_flat_vcfs(
+            genomic_path=args.genomic,
+            baseline_dir=Path(flat_dir),
+            lineage_predictions=Path(lineage_predictions),
+            output_dir=Path(args.output_dir),
+            config=config,
+            reuse_vcf_encoding=args.query_input_type == "encoded_vcf",
+        )
+    if flat_dir or lineage_predictions:
+        raise ValueError(
+            "--flat-baseline-dir and --lineage-predictions require --prediction-mode flat."
+        )
+    if args.query_input_type == "encoded_vcf":
+        raise ValueError("Saved VCF encoding requires --prediction-mode flat.")
 
     # Backward-compatible convenience: allow users to pass the binary bundle
     # through --registry while newer commands use the clearer --bundle flag.

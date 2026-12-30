@@ -724,6 +724,7 @@ def _select_panel_row(
     metric: str,
     min_score: float,
     selection_rule: str,
+    best_score_tolerance: float = 0.01,
 ) -> Tuple[pd.Series, str]:
     if panel_scores.empty:
         raise ValueError("No feature-panel scores were produced")
@@ -743,11 +744,16 @@ def _select_panel_row(
     rule = str(selection_rule).lower()
 
     if not passing.empty and rule == "smallest_passing":
-        selected = passing.sort_values(
+        best_passing_score = float(passing["_metric_value"].max())
+        near_best = passing[
+            passing["_metric_value"]
+            >= best_passing_score - float(best_score_tolerance)
+        ].copy()
+        selected = near_best.sort_values(
             by=["n_features", "_metric_value"],
             ascending=[True, False],
         ).iloc[0]
-        return selected, "smallest_panel_meeting_threshold"
+        return selected, "smallest_passing_panel_within_best_score_tolerance"
 
     if not passing.empty and rule == "best_passing":
         selected = passing.sort_values(
@@ -864,6 +870,9 @@ def run_feature_panel_separability_check(
             ),
             "selection_rule": str(
                 getattr(config, "feature_panel_selection_rule", "smallest_passing")
+            ),
+            "best_score_tolerance": float(
+                getattr(config, "feature_panel_best_score_tolerance", 0.01)
             ),
             "selection_reason": "feature_panel_check_disabled",
             "used_original_central_filtered_matrix": True,
@@ -1092,6 +1101,9 @@ def run_feature_panel_separability_check(
     selection_rule = str(
         getattr(config, "feature_panel_selection_rule", "smallest_passing")
     )
+    best_score_tolerance = float(
+        getattr(config, "feature_panel_best_score_tolerance", 0.01)
+    )
     supervised_classifier = _normalize_panel_classifier(
         getattr(config, "feature_panel_classifier", "lr")
     )
@@ -1102,6 +1114,7 @@ def run_feature_panel_separability_check(
             metric=selection_metric,
             min_score=min_score,
             selection_rule=selection_rule,
+            best_score_tolerance=best_score_tolerance,
         )
         selected_n = int(selected_row["n_features"])
         selected_feature_source = (
@@ -1130,6 +1143,7 @@ def run_feature_panel_separability_check(
         selected_score = float(selected_row[selection_metric])
         if selection_reason in {
             "smallest_panel_meeting_threshold",
+            "smallest_passing_panel_within_best_score_tolerance",
             "best_panel_meeting_threshold",
         }:
             status = "success"
@@ -1188,6 +1202,7 @@ def run_feature_panel_separability_check(
         "supervised_classifier": supervised_classifier,
         "minimum_required_score": float(min_score),
         "selection_rule": selection_rule,
+        "best_score_tolerance": float(best_score_tolerance),
         "threshold_failure_strategy": threshold_failure_strategy,
         "selection_reason": selection_reason,
         "model_training_allowed": not block_training,

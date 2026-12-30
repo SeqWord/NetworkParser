@@ -148,6 +148,15 @@ class TestEvaluationPack(unittest.TestCase):
             self.assertEqual(summary["status"], "success")
             self.assertTrue((td / "eval" / "evaluation_summary.json").exists())
             self.assertTrue((td / "eval" / "full_path_predictions.tsv").exists())
+            lineage = summary["per_level"]["level1_Lineage_clean"]
+            self.assertEqual(lineage["accuracy"], 1.0)
+            self.assertLess(lineage["accuracy_ci95"]["low"], 1.0)
+            self.assertEqual(lineage["accuracy_ci95"]["high"], 1.0)
+            self.assertEqual(
+                lineage["accuracy_ci_method"], "Wilson score interval (95%)"
+            )
+            self.assertLess(summary["full_path"]["accuracy_ci95"]["low"], 1.0)
+            self.assertEqual(summary["full_path"]["accuracy_ci95"]["high"], 1.0)
 
 
 class TestCircularityAndDashboard(unittest.TestCase):

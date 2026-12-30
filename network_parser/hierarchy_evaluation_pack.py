@@ -55,10 +55,16 @@ def run_hierarchy_evaluation_pack(
     Uses model_evaluation.evaluate_predictions for per-level packs.
     """
     try:
-        from network_parser.model_evaluation import evaluate_predictions
+        from network_parser.model_evaluation import (
+            evaluate_predictions,
+            wilson_interval,
+        )
         from network_parser.utils import normalize_sample_id
     except ImportError:  # pragma: no cover
-        from model_evaluation import evaluate_predictions  # type: ignore
+        from model_evaluation import (  # type: ignore
+            evaluate_predictions,
+            wilson_interval,
+        )
         from utils import normalize_sample_id  # type: ignore
 
     out = Path(output_dir)
@@ -208,6 +214,7 @@ def run_hierarchy_evaluation_pack(
     path_df = pd.DataFrame(path_rows)
     path_tsv = out / "full_path_predictions.tsv"
     path_df.to_csv(path_tsv, sep="\t", index=False)
+    full_path_ci = wilson_interval(n_correct_path, n_full)
 
     pack = {
         "status": "success",
@@ -221,6 +228,11 @@ def run_hierarchy_evaluation_pack(
             "n_fully_called": int(n_full),
             "n_correct": int(n_correct_path),
             "accuracy": float(n_correct_path / n_full) if n_full else None,
+            "accuracy_ci95": {
+                "low": full_path_ci[0],
+                "high": full_path_ci[1],
+            },
+            "accuracy_ci_method": "Wilson score interval (95%)",
             "tsv": str(path_tsv),
         },
         "per_level": {
@@ -228,9 +240,13 @@ def run_hierarchy_evaluation_pack(
                 "status": v.get("status"),
                 "n_evaluated_samples": v.get("n_evaluated_samples"),
                 "accuracy": v.get("accuracy"),
+                "accuracy_ci95": v.get("accuracy_ci95"),
                 "balanced_accuracy": v.get("balanced_accuracy"),
                 "accuracy_end_to_end_all_truth": v.get("accuracy_end_to_end_all_truth"),
+                "accuracy_end_to_end_ci95": v.get("accuracy_end_to_end_ci95"),
                 "coverage_call_rate": v.get("coverage_call_rate"),
+                "coverage_call_rate_ci95": v.get("coverage_call_rate_ci95"),
+                "accuracy_ci_method": v.get("accuracy_ci_method"),
             }
             if isinstance(v, dict)
             else v
